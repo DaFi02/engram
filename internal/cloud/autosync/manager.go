@@ -257,6 +257,9 @@ type Manager struct {
 	disabled  bool // set by StopForUpgrade, cleared by ResumeAfterUpgrade
 	wg        sync.WaitGroup
 	cancelFn  context.CancelFunc
+	// now returns the current UTC time; overridable in tests for deterministic
+	// lease renewal.
+	now func() time.Time
 	// push runs serially; continue the bounded quarantine scan across cycles.
 	quarantineAfterSeq int64
 
@@ -301,7 +304,15 @@ func New(localStore LocalStore, transport CloudTransport, cfg Config) *Manager {
 		cfg:       cfg,
 		status:    Status{Phase: PhaseIdle},
 		dirtyCh:   make(chan struct{}, 1),
+		now:       func() time.Time { return time.Now().UTC() },
 	}
+}
+
+func (m *Manager) nowUTC() time.Time {
+	if m.now != nil {
+		return m.now().UTC()
+	}
+	return time.Now().UTC()
 }
 
 // NotifyDirty signals the manager that local state has changed.
@@ -532,7 +543,7 @@ func (m *Manager) cycle(ctx context.Context) {
 	}
 
 	// Acquire lease.
-	now := time.Now().UTC()
+	now := m.nowUTC()
 	acquired, err := m.store.AcquireSyncLease(m.cfg.TargetKey, m.cfg.LeaseOwner, m.cfg.LeaseInterval, now)
 	if err != nil || !acquired {
 		return
@@ -541,9 +552,15 @@ func (m *Manager) cycle(ctx context.Context) {
 	m.leaseHeld = true
 	m.mu.Unlock()
 
+	cycleCtx := withCycleLease(ctx, &cycleLease{
+		manager:     m,
+		lastRenewed: now,
+		interval:    m.cfg.LeaseInterval,
+	})
+
 	// Only exclusively local per-entry preflight blocks can leave inbound
 	// replication independent of the outbound failure.
-	if err := m.push(ctx); err != nil {
+	if err := m.push(cycleCtx); err != nil {
 		if !safeOutboundBlock(err) {
 			reasonCode := classifyTransportError(err)
 			m.recordFailureWithReason(autosyncFailureMessage(m.cfg.TargetKey, fmt.Sprintf("push: %v", err), err), reasonCode)
@@ -557,7 +574,7 @@ func (m *Manager) cycle(ctx context.Context) {
 			blockedReason = "prompt_provenance_blocked"
 		}
 		m.recordBlocked(blockedMessage, blockedReason)
-		if err := m.pullPreservingSyncState(ctx); err != nil {
+		if err := m.pullPreservingSyncState(cycleCtx); err != nil {
 			reasonCode := classifyTransportError(err)
 			m.recordFailureWithReason(autosyncFailureMessage(m.cfg.TargetKey, fmt.Sprintf("pull: %v", err), err), reasonCode)
 			return
@@ -569,13 +586,74 @@ func (m *Manager) cycle(ctx context.Context) {
 		return
 	}
 
-	if err := m.pull(ctx); err != nil {
+	if err := m.pull(cycleCtx); err != nil {
 		reasonCode := classifyTransportError(err)
 		m.recordFailureWithReason(autosyncFailureMessage(m.cfg.TargetKey, fmt.Sprintf("pull: %v", err), err), reasonCode)
 		return
 	}
 
+	if err := renewCycleLease(cycleCtx); err != nil {
+		m.recordFailureWithReason(autosyncFailureMessage(m.cfg.TargetKey, fmt.Sprintf("lease: %v", err), err), classifyTransportError(err))
+		return
+	}
+
 	m.recordSuccess()
+}
+
+// ─── Lease Renewal ───────────────────────────────────────────────────────────
+
+// cycleLease renews a cycle's sync lease through the existing store contract:
+// re-acquiring with the same target/owner extends lease_until without any
+// schema change. Only cycles that acquired a lease carry one in their context,
+// so direct push/pull calls and short cycles keep their original behavior.
+type cycleLease struct {
+	manager     *Manager
+	lastRenewed time.Time
+	interval    time.Duration
+}
+
+type cycleLeaseContextKey struct{}
+
+type leaseRenewalError struct{ err error }
+
+func (e *leaseRenewalError) Error() string {
+	if e.err == nil {
+		return "sync lease renewal could not confirm ownership"
+	}
+	return fmt.Sprintf("sync lease renewal could not confirm ownership: %v", e.err)
+}
+
+func (e *leaseRenewalError) Unwrap() error { return e.err }
+
+func (l *cycleLease) renewIfNeeded() error {
+	if l == nil {
+		return nil
+	}
+	now := l.manager.nowUTC()
+	if l.interval > 0 && now.Before(l.lastRenewed.Add(l.interval/2)) {
+		return nil
+	}
+	acquired, err := l.manager.store.AcquireSyncLease(l.manager.cfg.TargetKey, l.manager.cfg.LeaseOwner, l.interval, now)
+	if err != nil {
+		return &leaseRenewalError{err: err}
+	}
+	if !acquired {
+		return &leaseRenewalError{}
+	}
+	l.lastRenewed = now
+	return nil
+}
+
+func withCycleLease(ctx context.Context, lease *cycleLease) context.Context {
+	return context.WithValue(ctx, cycleLeaseContextKey{}, lease)
+}
+
+func renewCycleLease(ctx context.Context) error {
+	if ctx == nil {
+		return nil
+	}
+	lease, _ := ctx.Value(cycleLeaseContextKey{}).(*cycleLease)
+	return lease.renewIfNeeded()
 }
 
 // classifyTransportError inspects an error and returns the appropriate reason_code.
@@ -654,6 +732,9 @@ func (m *Manager) push(ctx context.Context) error {
 	if ctx.Err() != nil {
 		return ctx.Err()
 	}
+	if err := renewCycleLease(ctx); err != nil {
+		return err
+	}
 
 	m.setPhase(PhasePushing)
 	if repairer, ok := m.store.(enrolledProjectRepairEnsurer); ok {
@@ -688,6 +769,9 @@ func (m *Manager) push(ctx context.Context) error {
 		if err := ctx.Err(); err != nil {
 			return errors.Join(append(failures, err)...)
 		}
+		if err := renewCycleLease(ctx); err != nil {
+			return errors.Join(append(failures, err)...)
+		}
 		pending, err := pager.ListPendingSyncMutationsAfterSeq(m.cfg.TargetKey, afterSeq, m.cfg.PushBatchSize)
 		if err != nil {
 			return errors.Join(append(failures, fmt.Errorf("list pending: %w", err))...)
@@ -707,7 +791,12 @@ func (m *Manager) push(ctx context.Context) error {
 			break
 		}
 		seen = true
-		failures = append(failures, m.pushPage(ctx, page)...)
+		pageFailures := m.pushPage(ctx, page)
+		failures = append(failures, pageFailures...)
+		var leaseErr *leaseRenewalError
+		if errors.As(errors.Join(pageFailures...), &leaseErr) {
+			return errors.Join(failures...)
+		}
 		if len(pending) < m.cfg.PushBatchSize || afterSeq >= highWater {
 			break
 		}
@@ -746,6 +835,10 @@ func (m *Manager) pushPage(ctx context.Context, pending []store.SyncMutation) []
 
 	for _, project := range order {
 		if err := ctx.Err(); err != nil {
+			failures = append(failures, err)
+			return failures
+		}
+		if err := renewCycleLease(ctx); err != nil {
 			failures = append(failures, err)
 			return failures
 		}
@@ -796,6 +889,10 @@ func (m *Manager) pushPage(ctx context.Context, pending []store.SyncMutation) []
 		if len(result.AcceptedSeqs) != len(entries) {
 			failures = append(failures, fmt.Errorf("transport push project %q: cloud accepted %d of %d mutations; refusing to ack local seqs", project, len(result.AcceptedSeqs), len(entries)))
 			continue
+		}
+		if err := renewCycleLease(ctx); err != nil {
+			failures = append(failures, err)
+			return failures
 		}
 		if err := m.store.AckSyncMutationSeqs(m.cfg.TargetKey, seqs); err != nil {
 			failures = append(failures, fmt.Errorf("ack project %q: %w", project, err))
@@ -856,6 +953,9 @@ func (m *Manager) pullWithSyncState(ctx context.Context, preserveSyncState bool)
 	if ctx.Err() != nil {
 		return ctx.Err()
 	}
+	if err := renewCycleLease(ctx); err != nil {
+		return err
+	}
 
 	m.setPhase(PhasePulling)
 
@@ -872,6 +972,9 @@ func (m *Manager) pullWithSyncState(ctx context.Context, preserveSyncState bool)
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
+		if err := renewCycleLease(ctx); err != nil {
+			return err
+		}
 
 		resp, err := m.transport.PullMutations(sinceSeq, m.cfg.PullBatchSize)
 		if err != nil {
@@ -879,6 +982,9 @@ func (m *Manager) pullWithSyncState(ctx context.Context, preserveSyncState bool)
 		}
 
 		for _, rm := range resp.Mutations {
+			if err := renewCycleLease(ctx); err != nil {
+				return err
+			}
 			localMut := store.SyncMutation{
 				Seq:        rm.Seq,
 				TargetKey:  m.cfg.TargetKey,
@@ -938,6 +1044,9 @@ func (m *Manager) pullWithSyncState(ctx context.Context, preserveSyncState bool)
 	sort.Strings(projectOrder)
 
 	for _, project := range projectOrder {
+		if err := renewCycleLease(ctx); err != nil {
+			return err
+		}
 		if res, err := m.store.ReplayDeferredForScope(m.cfg.TargetKey, project); err != nil {
 			log.Printf("[autosync] replayDeferred project=%q error: %v", project, err)
 		} else if res.Retried > 0 {
