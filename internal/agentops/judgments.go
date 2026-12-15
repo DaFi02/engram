@@ -64,8 +64,12 @@ func JudgeParams(args map[string]any) (store.JudgeRelationParams, error) {
 	if v, ok := args["evidence"].(string); ok && v != "" {
 		p.Evidence = &v
 	}
-	if v, ok := args["confidence"].(float64); ok {
-		if v < 0 || v > 1 {
+	if raw, present := args["confidence"]; present {
+		v, ok := raw.(float64)
+		if !ok {
+			return p, errors.New("confidence must be a number between 0.0 and 1.0")
+		}
+		if math.IsNaN(v) || math.IsInf(v, 0) || v < 0 || v > 1 {
 			return p, errors.New("confidence must be between 0.0 and 1.0")
 		}
 		p.Confidence = &v

@@ -2921,7 +2921,7 @@ func handleCompare(s *store.Store, _ *SessionActivity) server.ToolHandlerFunc {
 		if !okConf {
 			return mcp.NewToolResultError("confidence is required (float 0.0..1.0)"), nil
 		}
-		if rawConf < 0 || rawConf > 1 {
+		if math.IsNaN(rawConf) || math.IsInf(rawConf, 0) || rawConf < 0 || rawConf > 1 {
 			return mcp.NewToolResultError("confidence must be between 0.0 and 1.0"), nil
 		}
 
