@@ -17,6 +17,10 @@ func handleSearchPrompts(s *store.Store, cfg MCPConfig, activity *SessionActivit
 		if !ok || query == "" {
 			return mcp.NewToolResultError("query parameter is required"), nil
 		}
+		limit, err := countArg(req, "limit", 10)
+		if err != nil {
+			return mcp.NewToolResultError(err.Error()), nil
+		}
 		project := ""
 		if raw, supplied := req.GetArguments()["project"]; supplied {
 			var valid bool
@@ -44,7 +48,7 @@ func handleSearchPrompts(s *store.Store, cfg MCPConfig, activity *SessionActivit
 				return readProjectErrorResult(activity, res, err), nil
 			}
 		}
-		prompts, err := s.SearchPrompts(query, res.Project, intArg(req, "limit", 10))
+		prompts, err := s.SearchPrompts(query, res.Project, limit)
 		if err != nil {
 			return mcp.NewToolResultError(fmt.Sprintf("Search prompts error: %s", err)), nil
 		}

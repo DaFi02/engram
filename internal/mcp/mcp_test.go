@@ -1819,11 +1819,11 @@ func TestHelperArgsAndTruncate(t *testing.T) {
 		"flag":  true,
 	}}}
 
-	if got := intArg(req, "limit", 10); got != 7 {
-		t.Fatalf("expected intArg=7, got %d", got)
+	if got, err := countArg(req, "limit", 10); err != nil || got != 7 {
+		t.Fatalf("expected countArg=7, got %d err=%v", got, err)
 	}
-	if got := intArg(req, "missing", 10); got != 10 {
-		t.Fatalf("expected default intArg=10, got %d", got)
+	if got, err := countArg(req, "missing", 10); err != nil || got != 10 {
+		t.Fatalf("expected default countArg=10, got %d err=%v", got, err)
 	}
 	if got := boolArg(req, "flag", false); !got {
 		t.Fatalf("expected boolArg true")

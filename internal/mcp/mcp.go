@@ -1374,7 +1374,10 @@ func handleSearch(s *store.Store, cfg MCPConfig, activity *SessionActivity) serv
 		matchMode, _ := req.GetArguments()["match_mode"].(string)
 		responseFormat, _ := req.GetArguments()["response_format"].(string)
 		allProjects := boolArg(req, "all_projects", false)
-		limit := intArg(req, "limit", 10)
+		limit, err := countArg(req, "limit", 10)
+		if err != nil {
+			return mcp.NewToolResultError(err.Error()), nil
+		}
 
 		// Validate match_mode before any project resolution or DB work.
 		if matchMode != "" && matchMode != "all" && matchMode != "any" {
@@ -1935,7 +1938,10 @@ func handleReview(s *store.Store, cfg MCPConfig, activities ...*SessionActivity)
 		switch strings.TrimSpace(action) {
 		case "list":
 			projectFilter, _ := req.GetArguments()["project"].(string)
-			limit := intArg(req, "limit", 10)
+			limit, err := countArg(req, "limit", 10)
+			if err != nil {
+				return mcp.NewToolResultError(err.Error()), nil
+			}
 			detRes, _ := projectpkg.Resolve(projectpkg.ResolutionOptions{Mode: projectpkg.ResolutionAll})
 			if strings.TrimSpace(projectFilter) != "" {
 				var err error
@@ -2414,8 +2420,14 @@ func handleTimeline(s *store.Store, cfg MCPConfig, activities ...*SessionActivit
 		if observationID == 0 {
 			return mcp.NewToolResultError("observation_id is required"), nil
 		}
-		before := intArg(req, "before", 5)
-		after := intArg(req, "after", 5)
+		before, err := countArg(req, "before", 5)
+		if err != nil {
+			return mcp.NewToolResultError(err.Error()), nil
+		}
+		after, err := countArg(req, "after", 5)
+		if err != nil {
+			return mcp.NewToolResultError(err.Error()), nil
+		}
 		projectOverride, _ := req.GetArguments()["project"].(string)
 
 		// Resolve project: validate override or auto-detect (REQ-310, REQ-311, REQ-314)
@@ -4042,18 +4054,12 @@ func resolveFallbackSessionIDAtDirectory(s *store.Store, project, directory stri
 	return defaultSessionID(project), nil
 }
 
-func intArg(req mcp.CallToolRequest, key string, defaultVal int) int {
-	v, ok := req.GetArguments()[key].(float64)
-	if !ok {
-		return defaultVal
-	}
-	return int(v)
-}
-
 // historyCursorArg reads the optional history_cursor argument as a
-// non-negative integer, defaulting to 0 (the most recent page) when omitted.
-// Invalid values return an error that the handler surfaces as a tool error, so
-// a malformed cursor can never be silently misread.
+// non-negative integer, defaulting to 0 (the most recent page) when the key is
+// absent. Any present value, including explicit JSON null, delegates to
+// agentops.HistoryCursor, the shared validated parser used by both MCP and
+// HTTP, so a malformed cursor surfaces a tool error naming the key instead of
+// being silently misread.
 func historyCursorArg(req mcp.CallToolRequest) (int64, error) {
 	raw, ok := req.GetArguments()["history_cursor"]
 	if !ok {
@@ -4063,10 +4069,11 @@ func historyCursorArg(req mcp.CallToolRequest) (int64, error) {
 }
 
 // int64Arg reads a numeric observation ID (or relation ID) argument,
-// rejecting fractional, NaN and out-of-range values instead of silently
+// rejecting fractional, NaN, ±Inf and out-of-range values instead of silently
 // truncating them: int(2.9) would otherwise address observation #2, so a
 // malformed id could update or delete a different memory than the caller
-// named. It mirrors historyCursorArg's contract.
+// named. It is the internal validated core for numeric ids in this package;
+// counts build on it through countArg.
 func int64Arg(req mcp.CallToolRequest, key string, defaultVal int64) (int64, error) {
 	raw, ok := req.GetArguments()[key]
 	if !ok || raw == nil {
@@ -4077,6 +4084,23 @@ func int64Arg(req mcp.CallToolRequest, key string, defaultVal int64) (int64, err
 		return 0, fmt.Errorf("%s must be an integer", key)
 	}
 	return int64(f), nil
+}
+
+// countArg reads an optional count/limit argument (mem_search limit,
+// mem_review list limit, mem_timeline before/after, mem_search_prompts limit).
+// An absent key or a non-positive value resolves to defaultVal, the documented
+// "use the default" schema contract; a fractional, mistyped, NaN, ±Inf or
+// out-of-range value is an error naming the key instead of a silent truncation
+// or mistype absorption.
+func countArg(req mcp.CallToolRequest, key string, defaultVal int) (int, error) {
+	v, err := int64Arg(req, key, int64(defaultVal))
+	if err != nil {
+		return 0, err
+	}
+	if v <= 0 {
+		return defaultVal, nil
+	}
+	return int(v), nil
 }
 
 func boolArg(req mcp.CallToolRequest, key string, defaultVal bool) bool {

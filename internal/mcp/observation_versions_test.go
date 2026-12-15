@@ -11,27 +11,48 @@ import (
 	mcppkg "github.com/mark3labs/mcp-go/mcp"
 )
 
+// historyCursorArg delegates to agentops.HistoryCursor, so it keeps that
+// contract exactly: absent → 0, while any present value including explicit JSON
+// null, negative/fractional/NaN/±Inf/out-of-range/mistyped → the same
+// "non-negative integer" message naming the key.
 func TestHistoryCursorArgInt64Boundary(t *testing.T) {
+	const message = "history_cursor must be a non-negative integer"
 	for _, tc := range []struct {
 		name    string
-		value   float64
+		args    map[string]any
 		want    int64
 		wantErr bool
 	}{
-		{name: "boundary", value: 0x1p63, wantErr: true},
-		{name: "below boundary", value: math.Nextafter(0x1p63, 0), want: math.MaxInt64 - 1023},
-		{name: "zero", value: 0, want: 0},
-		{name: "ordinary", value: 42, want: 42},
+		{name: "absent defaults to zero", args: map[string]any{}},
+		{name: "null is rejected", args: map[string]any{"history_cursor": nil}, wantErr: true},
+		{name: "zero", args: map[string]any{"history_cursor": 0.0}, want: 0},
+		{name: "ordinary", args: map[string]any{"history_cursor": 42.0}, want: 42},
+		{name: "boundary", args: map[string]any{"history_cursor": 0x1p63}, wantErr: true},
+		{name: "below boundary", args: map[string]any{"history_cursor": math.Nextafter(0x1p63, 0)}, want: math.MaxInt64 - 1023},
+		{name: "fractional", args: map[string]any{"history_cursor": 1.5}, wantErr: true},
+		{name: "negative", args: map[string]any{"history_cursor": -1.0}, wantErr: true},
+		{name: "NaN", args: map[string]any{"history_cursor": math.NaN()}, wantErr: true},
+		{name: "+Inf", args: map[string]any{"history_cursor": math.Inf(1)}, wantErr: true},
+		{name: "-Inf", args: map[string]any{"history_cursor": math.Inf(-1)}, wantErr: true},
+		{name: "string", args: map[string]any{"history_cursor": "1"}, wantErr: true},
+		{name: "bool", args: map[string]any{"history_cursor": true}, wantErr: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			got, err := historyCursorArg(mcppkg.CallToolRequest{Params: mcppkg.CallToolParams{Arguments: map[string]any{
-				"history_cursor": tc.value,
-			}}})
-			if (err != nil) != tc.wantErr {
-				t.Fatalf("historyCursorArg(%v) error = %v, wantErr %v", tc.value, err, tc.wantErr)
+			got, err := historyCursorArg(mcppkg.CallToolRequest{Params: mcppkg.CallToolParams{Arguments: tc.args}})
+			if tc.wantErr {
+				if err == nil || err.Error() != message {
+					t.Fatalf("historyCursorArg(%v) error = %v, want %q", tc.args, err, message)
+				}
+				if got != 0 {
+					t.Fatalf("historyCursorArg(%v) = %d on error, want 0", tc.args, got)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("historyCursorArg(%v): unexpected error: %v", tc.args, err)
 			}
 			if got != tc.want {
-				t.Fatalf("historyCursorArg(%v) = %d, want %d", tc.value, got, tc.want)
+				t.Fatalf("historyCursorArg(%v) = %d, want %d", tc.args, got, tc.want)
 			}
 		})
 	}

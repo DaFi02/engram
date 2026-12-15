@@ -6,6 +6,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	mcppkg "github.com/mark3labs/mcp-go/mcp"
 
@@ -135,6 +136,225 @@ func TestInt64ArgBoundaries(t *testing.T) {
 			}
 			if got != tc.want {
 				t.Fatalf("int64Arg(%v) = %d, want %d", tc.value, got, tc.want)
+			}
+		})
+	}
+}
+
+// Numeric count arguments (mem_search limit, mem_review list limit,
+// mem_timeline before/after, mem_search_prompts limit) are read by one shared
+// validated helper. Absent keys and non-positive values keep the documented
+// "use the default" contract; malformed values become a tool error naming the
+// key instead of being silently truncated (int(2.5) == 2) or absorbed as the
+// default (a string or bool limit used to vanish without a word).
+func TestCountArgumentsRejectMalformedValues(t *testing.T) {
+	seed := func(t *testing.T, s *store.Store) int64 {
+		t.Helper()
+		if err := s.CreateSession("s-count", "engram", t.TempDir()); err != nil {
+			t.Fatalf("create session: %v", err)
+		}
+		id, err := s.AddObservation(store.AddObservationParams{SessionID: "s-count", Type: "discovery", Title: "Count", Content: "count", Project: "engram", Scope: "project"})
+		if err != nil {
+			t.Fatalf("seed observation: %v", err)
+		}
+		return id
+	}
+
+	merge := func(base, extra map[string]any) map[string]any {
+		for k, v := range extra {
+			base[k] = v
+		}
+		return base
+	}
+
+	sites := []struct {
+		name string
+		key  string
+		args func(observationID int64, extra map[string]any) map[string]any
+		call func(t *testing.T, s *store.Store, args map[string]any) *mcppkg.CallToolResult
+	}{
+		{
+			name: "mem_search limit",
+			key:  "limit",
+			args: func(_ int64, extra map[string]any) map[string]any {
+				return merge(map[string]any{"query": "anything"}, extra)
+			},
+			call: func(t *testing.T, s *store.Store, args map[string]any) *mcppkg.CallToolResult {
+				t.Helper()
+				h := handleSearch(s, MCPConfig{}, NewSessionActivity(10*time.Minute))
+				res, err := h(context.Background(), mcppkg.CallToolRequest{Params: mcppkg.CallToolParams{Arguments: args}})
+				if err != nil {
+					t.Fatalf("mem_search: %v", err)
+				}
+				return res
+			},
+		},
+		{
+			name: "mem_review list limit",
+			key:  "limit",
+			args: func(_ int64, extra map[string]any) map[string]any {
+				return merge(map[string]any{"action": "list"}, extra)
+			},
+			call: func(t *testing.T, s *store.Store, args map[string]any) *mcppkg.CallToolResult {
+				t.Helper()
+				h := handleReview(s, MCPConfig{})
+				res, err := h(context.Background(), mcppkg.CallToolRequest{Params: mcppkg.CallToolParams{Arguments: args}})
+				if err != nil {
+					t.Fatalf("mem_review: %v", err)
+				}
+				return res
+			},
+		},
+		{
+			name: "mem_timeline before",
+			key:  "before",
+			args: func(id int64, extra map[string]any) map[string]any {
+				return merge(map[string]any{"observation_id": float64(id)}, extra)
+			},
+			call: func(t *testing.T, s *store.Store, args map[string]any) *mcppkg.CallToolResult {
+				t.Helper()
+				h := handleTimeline(s, MCPConfig{})
+				res, err := h(context.Background(), mcppkg.CallToolRequest{Params: mcppkg.CallToolParams{Arguments: args}})
+				if err != nil {
+					t.Fatalf("mem_timeline: %v", err)
+				}
+				return res
+			},
+		},
+		{
+			name: "mem_timeline after",
+			key:  "after",
+			args: func(id int64, extra map[string]any) map[string]any {
+				return merge(map[string]any{"observation_id": float64(id)}, extra)
+			},
+			call: func(t *testing.T, s *store.Store, args map[string]any) *mcppkg.CallToolResult {
+				t.Helper()
+				h := handleTimeline(s, MCPConfig{})
+				res, err := h(context.Background(), mcppkg.CallToolRequest{Params: mcppkg.CallToolParams{Arguments: args}})
+				if err != nil {
+					t.Fatalf("mem_timeline: %v", err)
+				}
+				return res
+			},
+		},
+		{
+			name: "mem_search_prompts limit",
+			key:  "limit",
+			args: func(_ int64, extra map[string]any) map[string]any {
+				return merge(map[string]any{"query": "anything"}, extra)
+			},
+			call: func(t *testing.T, s *store.Store, args map[string]any) *mcppkg.CallToolResult {
+				t.Helper()
+				h := handleSearchPrompts(s, MCPConfig{}, NewSessionActivity(10*time.Minute))
+				res, err := h(context.Background(), mcppkg.CallToolRequest{Params: mcppkg.CallToolParams{Arguments: args}})
+				if err != nil {
+					t.Fatalf("mem_search_prompts: %v", err)
+				}
+				return res
+			},
+		},
+	}
+
+	malformed := []struct {
+		name  string
+		value any
+	}{
+		{name: "fractional", value: 2.5},
+		{name: "NaN", value: math.NaN()},
+		{name: "+Inf", value: math.Inf(1)},
+		{name: "-Inf", value: math.Inf(-1)},
+		{name: "above int64 boundary", value: 0x1p63},
+		{name: "string", value: "10"},
+		{name: "bool", value: true},
+	}
+
+	defaults := []struct {
+		name  string
+		value any
+		use   bool
+	}{
+		{name: "absent uses the default"},
+		{name: "explicit zero uses the default", value: float64(0), use: true},
+		{name: "negative uses the default", value: float64(-1), use: true},
+	}
+
+	for _, site := range sites {
+		t.Run(site.name, func(t *testing.T) {
+			for _, tc := range malformed {
+				t.Run(tc.name, func(t *testing.T) {
+					s := newMCPTestStore(t)
+					id := seed(t, s)
+					res := site.call(t, s, site.args(id, map[string]any{site.key: tc.value}))
+					if res == nil || !res.IsError || !strings.Contains(textOf(res), site.key+" must be an integer") {
+						t.Fatalf("%s=%v must be a tool error naming %q, got %+v", site.key, tc.value, site.key, res)
+					}
+				})
+			}
+			for _, tc := range defaults {
+				t.Run(tc.name, func(t *testing.T) {
+					s := newMCPTestStore(t)
+					id := seed(t, s)
+					extra := map[string]any{}
+					if tc.use {
+						extra[site.key] = tc.value
+					}
+					res := site.call(t, s, site.args(id, extra))
+					if res == nil || res.IsError {
+						t.Fatalf("%s must keep the documented default, got %+v", tc.name, res)
+					}
+				})
+			}
+		})
+	}
+}
+
+// countArg is the shared validated parser behind every numeric count argument
+// (mem_search/mem_search_prompts/mem_review limits, mem_timeline before/after).
+// Absent and non-positive values keep the documented default; malformed values
+// are an error naming the key instead of being silently truncated or absorbed.
+func TestCountArgBoundaries(t *testing.T) {
+	tests := []struct {
+		name    string
+		value   any
+		present bool
+		want    int
+		wantErr bool
+	}{
+		{name: "absent key returns default", present: false, want: 10},
+		{name: "null value returns default", value: nil, present: true, want: 10},
+		{name: "integer accepted", value: float64(7), present: true, want: 7},
+		{name: "explicit zero uses default", value: float64(0), present: true, want: 10},
+		{name: "negative uses default", value: float64(-4), present: true, want: 10},
+		{name: "min int64 uses default", value: -0x1p63, present: true, want: 10},
+		{name: "fractional rejected", value: 2.5, present: true, wantErr: true},
+		{name: "negative fractional rejected", value: -0.5, present: true, wantErr: true},
+		{name: "NaN rejected", value: math.NaN(), present: true, wantErr: true},
+		{name: "+Inf rejected", value: math.Inf(1), present: true, wantErr: true},
+		{name: "-Inf rejected", value: math.Inf(-1), present: true, wantErr: true},
+		{name: "max boundary rejected", value: 0x1p63, present: true, wantErr: true},
+		{name: "below min boundary rejected", value: math.Nextafter(-0x1p63, math.Inf(-1)), present: true, wantErr: true},
+		{name: "string rejected", value: "10", present: true, wantErr: true},
+		{name: "bool rejected", value: true, present: true, wantErr: true},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			args := map[string]any{"other": "kept"}
+			if tc.present {
+				args["limit"] = tc.value
+			}
+			req := mcppkg.CallToolRequest{Params: mcppkg.CallToolParams{Arguments: args}}
+			got, err := countArg(req, "limit", 10)
+			if tc.wantErr {
+				if err == nil || err.Error() != "limit must be an integer" {
+					t.Fatalf("countArg(%v) error = %v, want %q", tc.value, err, "limit must be an integer")
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("countArg(%v): unexpected error: %v", tc.value, err)
+			}
+			if got != tc.want {
+				t.Fatalf("countArg(%v) = %d, want %d", tc.value, got, tc.want)
 			}
 		})
 	}
